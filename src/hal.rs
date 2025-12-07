@@ -1,0 +1,499 @@
+use core::ptr::null_mut;
+
+use esp32::{HINF, SLC, SLCHOST};
+use esp_hal::dma::{
+    DmaDescriptor, DmaDescriptorFlags, DmaRxBuf, DmaRxBuffer, DmaTxBuf, DmaTxBuffer,
+};
+
+use crate::{
+    hal::ring_buffer::{RingBuf, RingBufGet},
+    ll,
+};
+
+pub mod ring_buffer {
+    use super::DmaHalDescriptor;
+    use super::Error;
+    use core::ptr::null_mut;
+
+    use esp_hal::dma::DmaDescriptor;
+
+    pub enum RingBufGet {
+        One,
+        All,
+    }
+
+    pub enum RingBufPtr {
+        Write,
+        Read,
+        Free,
+    }
+
+    pub struct RingBuf {
+        pub data: *mut u8,
+        pub size: usize,
+        pub write_ptr: *mut u8,
+        pub read_ptr: *mut u8,
+        pub free_ptr: *mut u8,
+    }
+    const HAL_DESC_SIZE: usize = size_of::<DmaDescriptor>();
+
+    impl RingBuf {
+        pub fn offset_ptr(&self, ptr: RingBufPtr, offset: usize) -> *mut u8 {
+            let buf_ptr = match ptr {
+                RingBufPtr::Write => self.write_ptr,
+                RingBufPtr::Read => self.read_ptr,
+                RingBufPtr::Free => self.free_ptr,
+            };
+
+            unsafe {
+                let mut offset_ptr = buf_ptr.offset(offset as isize);
+                if offset_ptr >= self.data.add(self.size) {
+                    offset_ptr = offset_ptr.offset(self.size as isize);
+                }
+                offset_ptr
+            }
+        }
+
+        pub fn send<T>(
+            &mut self,
+            copy_callback: Option<fn(*mut u8, *mut T) -> Result<(), super::Error>>,
+            arg: *mut T,
+        ) -> Result<(), super::Error> {
+            let get_ptr = self.offset_ptr(RingBufPtr::Write, HAL_DESC_SIZE);
+            if let Some(func) = copy_callback {
+                func(get_ptr, arg)?;
+            }
+            self.write_ptr = get_ptr;
+            Ok(())
+        }
+
+        pub fn recv(
+            &mut self,
+            start: *mut *mut DmaHalDescriptor,
+            end: *mut *mut DmaHalDescriptor,
+            get: RingBufGet,
+        ) -> Result<(), super::Error> {
+            assert_eq!(self.free_ptr, self.read_ptr);
+            if start.is_null() && end.is_null() {
+                Err(Error::InvalidArg)
+            } else if self.read_ptr == self.write_ptr {
+                Err(Error::NotFound)
+            } else {
+                let get_start = self.offset_ptr(RingBufPtr::Read, HAL_DESC_SIZE);
+
+                self.read_ptr = match get {
+                    RingBufGet::One => self.write_ptr,
+                    RingBufGet::All => get_start,
+                };
+
+                if !start.is_null() {
+                    unsafe {
+                        *start = get_start.cast();
+                    }
+                }
+                if !end.is_null() {
+                    unsafe {
+                        *end = self.read_ptr.cast();
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        pub fn r#return(&mut self, ptr: *mut u8) -> usize {
+            assert_eq!(self.offset_ptr(RingBufPtr::Free, HAL_DESC_SIZE), ptr);
+            let size = (self.read_ptr.addr() + self.size - self.free_ptr.addr()) % self.size;
+            let count = size / HAL_DESC_SIZE;
+            assert_eq!(count * HAL_DESC_SIZE, size);
+            self.free_ptr = self.read_ptr;
+            count
+        }
+
+        // TODO refactor with optinal if idomatic
+        pub fn peek_front(&self) -> *mut u8 {
+            if (self.read_ptr != self.write_ptr) {
+                self.offset_ptr(RingBufPtr::Read, HAL_DESC_SIZE)
+            } else {
+                null_mut()
+            }
+        }
+
+        pub fn peak_rear(&self) -> *mut u8 {
+            self.write_ptr
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.read_ptr == self.write_ptr
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum Error {
+    NoCard,
+    InvalidArg,
+    InvalidState,
+    NotFound,
+}
+
+enum SendMode {
+    One,
+    All,
+}
+
+#[derive(PartialEq, Debug)]
+enum SendState {
+    Idle,
+    WaitForStart,
+    Sending,
+    GettingResult,
+    GettingUnsentDesc,
+}
+
+pub const START_DESC: DmaDescriptor = {
+    let mut flags = 0;
+    flags |= 1 << 31; // owner
+    flags |= 1 << 23; // size
+    flags |= 1 << 11; // length
+    flags |= 1 << 30; // eof
+
+    DmaDescriptor {
+        flags: DmaDescriptorFlags(flags),
+        buffer: 0x3ffbbbbb as *mut u8,
+        next: null_mut(),
+    }
+};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DmaHalDescriptor {
+    pub dma_desc: DmaDescriptor,
+    pub pkt_len: usize,
+    pub arg: *mut u8,
+}
+
+pub struct Context {
+    slc_host: SLCHOST,
+    slc: SLC,
+    hinf: HINF,
+    send_state: SendState,
+    send_mode: SendMode,
+    send_queue_size: usize,
+    recv_buffer_size: usize,
+    send_desc_queue: RingBuf,
+    in_flight_head: *mut DmaHalDescriptor,
+    in_flight_end: *mut DmaHalDescriptor,
+    in_flight_next: *mut DmaHalDescriptor,
+    returned_desc: *mut DmaHalDescriptor,
+    // recv_link_list: (), // ring buf
+    // timing
+    // highspeed
+    no_highspeed: bool,
+    timing: ll::SDIOSlaveTiming,
+    tail_pkt_len: usize,
+}
+
+impl Context {
+    pub fn init(
+        slc_host: SLCHOST,
+        slc: SLC,
+        hinf: HINF,
+        send_mode: SendMode,
+        send_desc_queue: RingBuf,
+    ) -> Result<Self, Error> {
+        let mut context = Self {
+            slc_host,
+            slc,
+            hinf,
+            send_state: SendState::Idle,
+            send_mode,
+            no_highspeed: true,
+            timing: ll::SDIOSlaveTiming::PSendPSample, // recomened for default
+            send_desc_queue,
+            send_queue_size: 30,  // FIX
+            recv_buffer_size: 30, // FIX
+        };
+
+        context.init_send_queue()?;
+        Ok(context)
+    }
+
+    pub fn hw_init(&self) {
+        ll::init(&self.slc);
+        ll::enable_hs(&self.hinf, !self.no_highspeed);
+        ll::set_timing(&self.slc_host, self.timing);
+        let mut intr_ena = 0xff;
+        ll::slvint_set_ena(&self.slc, &mut intr_ena);
+    }
+
+    pub fn init_send_queue(&mut self) -> Result<(), Error> {
+        let buf = &mut self.send_desc_queue;
+
+        // Init pointers
+        buf.write_ptr = buf.data;
+        buf.read_ptr = buf.data;
+        buf.free_ptr = buf.data;
+
+        let mut first = null_mut();
+        let mut last = null_mut();
+        // No copy for first descriptor
+
+        buf.send::<()>(None, null_mut())?;
+        for _ in 0..=self.send_queue_size {
+            buf.recv(&raw mut last, null_mut(), ring_buffer::RingBufGet::One)?;
+
+            // link desc to last
+            buf.send(
+                Some(|desc, arg| {
+                    send_desc_next_set(desc.cast(), arg);
+                    Ok(())
+                }),
+                last.cast(),
+            )?;
+
+            buf.r#return(last.cast());
+        }
+
+        first = null_mut();
+        last = null_mut();
+
+        // clear queue
+        buf.recv(&raw mut first, &raw mut last, ring_buffer::RingBufGet::All)
+            .expect("Infalliable!");
+        assert_eq!(first, last);
+        buf.r#return(first.cast());
+        Ok(())
+    }
+
+    pub fn se_ioready(&self, ready: bool) {
+        ll::set_ioready(&self.hinf, ready);
+    }
+
+    // ---- Send
+
+    fn send_isr_invoker_enable(&mut self) {
+        ll::send::reset(&self.slc);
+        ll::send::start(&self.slc, START_DESC.next);
+
+        // wait for rx_done
+        while !ll::send::invoker_ready(&self.slc) {}
+        ll::send::stop(&self.slc);
+        ll::send::hostint_clr(&self.slc_host);
+    }
+
+    fn send_isr_invoker_diable(&self) {
+        ll::send::part_done_clear(&self.slc);
+    }
+
+    fn send_handle_isr_invoke(&self) {
+        ll::send::part_done_intr_ena(&self.slc, false);
+    }
+
+    fn send_start(&mut self) -> Result<(), Error> {
+        match self.send_state {
+            SendState::Idle => Err(Error::InvalidState), // already started
+            _ => {
+                self.send_state = SendState::WaitForStart;
+                self.send_isr_invoker_enable();
+                ll::send::intr_clr(&self.slc);
+                ll::send::intr_ena(&self.slc, true);
+                Ok(())
+            }
+        }
+    }
+
+    fn send_stop(&mut self) {
+        ll::send::stop(&self.slc);
+        self.send_isr_invoker_diable();
+        ll::send::intr_ena(&self.slc, false);
+        self.send_state = SendState::Idle;
+    }
+
+    fn send_new_packet(&mut self) {
+        let start_desc = self.in_flight_head;
+        let end_desc = self.in_flight_end;
+        assert!(!start_desc.is_null());
+        assert!(!end_desc.is_null());
+
+        ll::send::stop(&self.slc);
+        ll::send::reset(&self.slc);
+        ll::send::start(&self.slc, start_desc.cast()); // Yes this looks cooked but im pretty sure its allighned right in mem so we good
+
+        ll::send::write_len(&self.slc, unsafe { end_desc.read().pkt_len });
+
+        self.send_state = SendState::Sending
+    }
+
+    fn send_check_new_packet(&mut self) -> Result<(), Error> {
+        let mut start = null_mut();
+        let mut end = null_mut();
+
+        self.send_desc_queue.recv(
+            &raw mut start,
+            &raw mut end,
+            match self.send_mode {
+                SendMode::One => RingBufGet::One,
+                SendMode::All => RingBufGet::All,
+            },
+        )?;
+
+        self.in_flight_head = start;
+        self.in_flight_end = end;
+        unsafe { *end }.dma_desc.set_suc_eof(true); // double check that the move is not harmful
+        self.in_flight_next = send_desc_next(end);
+        send_desc_next_set(end, null_mut());
+        Ok(())
+    }
+
+    fn sdio_slave_hal_send_eof_happened(&self) -> bool {
+        // Goto idle state (cur_start=NULL) if transmission done,
+        // also update sequence and recycle descs.
+        if ll::send::done(&self.slc) {
+            //check current state
+            assert_eq!(self.send_state, SendState::Sending);
+            ll::send::intr_clr(&self.slc);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn send_reset_counter(&mut self) -> Result<(), Error> {
+        match self.send_state {
+            SendState::Idle => {
+                ll::send::write_len(&self.slc, 0);
+
+                self.tail_pkt_len = 0;
+                let mut desc = self.in_flight_head;
+                while !desc.is_null() {
+                    self.tail_pkt_len = unsafe { *desc }.dma_desc.len();
+                    unsafe { *desc }.pkt_len = self.tail_pkt_len;
+                    desc = send_desc_next(desc);
+                }
+
+                desc = self.send_desc_queue.peek_front().cast();
+                while !desc.is_null() {
+                    self.tail_pkt_len += unsafe { *desc }.dma_desc.len();
+                    unsafe { *desc }.pkt_len = self.tail_pkt_len;
+                    desc = send_desc_next(desc);
+                }
+
+                Ok(())
+            }
+            _ => Err(Error::InvalidState),
+        }
+    }
+
+    fn send_get_inflight_desc<T>(
+        &mut self,
+        out_arg: *mut *mut T,
+        out_returned_cnt: *mut usize,
+        init: bool,
+    ) -> Result<(), Error> {
+        if init {
+            assert!(self.returned_desc.is_null());
+            self.returned_desc = self.in_flight_head;
+            self.send_state = SendState::GettingResult;
+        }
+
+        if !self.in_flight_head.is_null() {
+            assert!(!self.in_flight_end.is_null());
+            self.returned_desc = send_desc_next(self.returned_desc);
+            Ok(())
+        } else {
+            if !self.in_flight_head.is_null() {
+                send_desc_next_set(self.in_flight_end, self.in_flight_next.cast()); // more cooked casting :p
+
+                unsafe {
+                    *out_returned_cnt = self.send_desc_queue.r#return(self.in_flight_head.cast())
+                };
+            }
+
+            self.in_flight_head = null_mut();
+            self.in_flight_end = null_mut();
+
+            Err(Error::NotFound)
+        }
+    }
+
+    fn send_get_unsent_desc<T>(
+        &mut self,
+        out_arg: *mut *mut T,
+        out_returned_cnt: *mut usize,
+        init: bool,
+    ) -> Result<(), Error> {
+    }
+
+    fn send_get_next_finished_arg(
+        &mut self,
+        out_arg: *mut *mut u8,
+        out_returned_cnt: *mut usize,
+    ) -> Result<(), Error> {
+        let mut head = null_mut();
+        let mut tail = null_mut();
+        match self
+            .send_desc_queue
+            .recv(&raw mut head, &raw mut tail, RingBufGet::One)
+        {
+            Ok(_) => {
+                assert_eq!(head, tail);
+                unsafe {
+                    *out_arg = (*head).arg;
+                    *out_returned_cnt = self.send_desc_queue.r#return(head.cast());
+                }
+                Ok(())
+            }
+            Err(err) => Err(match err {
+                Error::NotFound => {
+                    self.send_state = SendState::Idle;
+                    self.tail_pkt_len = ll::send::read_len(&self.slc_host) as usize;
+                    err
+                }
+                _ => err,
+            }),
+        }
+    }
+
+    fn send_flush_next_buffer(
+        &mut self,
+        out_arg: *mut *mut u8,
+        out_returned_cnt: *mut usize,
+    ) -> Result<(), Error> {
+        let mut ret = Ok(());
+        unsafe { *out_returned_cnt = 0 };
+        let init = match self.send_state {
+            SendState::Idle => true,
+            _ => false,
+        };
+
+        if !init {
+            if self.send_state != SendState::GettingResult
+                && self.send_state != SendState::GettingUnsentDesc
+            {
+                Err(Error::InvalidState)?;
+            }
+        }
+
+        if init || self.send_state == SendState::GettingResult {
+            ret = self.send_get_inflight_desc(out_arg, out_returned_cnt, init);
+            if ret.is_err_and(|e| e == Error::NotFound) {
+                self.send_state = SendState::GettingUnsentDesc;
+            }
+        }
+        if self.send_state == SendState::GettingUnsentDesc {
+            todo!();
+            // ret = self.get
+        }
+        ret
+    }
+}
+
+fn send_desc_next(desc: *mut DmaHalDescriptor) -> *mut DmaHalDescriptor {
+    // again same allignment in memory...
+    // yes this is cooked
+    unsafe { *desc }.dma_desc.next.cast()
+}
+
+fn send_desc_next_set(desc: *mut DmaHalDescriptor, arg: *mut DmaDescriptor) {
+    unsafe { *desc.cast::<DmaDescriptor>() }.next = arg;
+}
