@@ -101,6 +101,10 @@ pub unsafe fn slvint_fetch_clear(slc: &SLC, out_slv_int: &mut u32) {
     slc._0int_clr().write(|w| w.bits(slv_int));
 }
 
+pub fn get_intr_status_reg(slc: &SLC) -> u32 {
+    slc._0int_st().read().bits()
+}
+
 pub fn init_version(hinf: &HINF) {
     hinf.cfg_data1()
         .write(|w| unsafe { w.sdio_ver().bits(0x232) });
@@ -190,6 +194,7 @@ pub mod send {
 
 pub mod recv {
     use esp32::SLC;
+    use esp_hal::dma::DmaDescriptor;
 
     pub fn intr_ena(slc: &SLC, ena: bool) {
         slc._0int_ena()
@@ -197,9 +202,9 @@ pub mod recv {
     }
 
     // TODO make descriptor struct with addr
-    pub fn start(slc: &SLC, desc: u32) {
+    pub fn start(slc: &SLC, desc: *mut DmaDescriptor) {
         slc._0tx_link().write(|w| {
-            unsafe { w.slc0_txlink_addr().bits(desc) };
+            unsafe { w.slc0_txlink_addr().bits(desc.addr() as u32) };
             w.slc0_txlink_start().set_bit()
         });
     }
@@ -249,7 +254,7 @@ pub mod host {
         use esp32::SDHOST;
         use esp_hal::dma::DmaDescriptor;
 
-        fn dmac_init(host: SDHOST, desc: *mut DmaDescriptor) {
+        pub fn dmac_init(host: SDHOST, desc: *mut DmaDescriptor) {
             // Set bus mode
             host.bmod().write(|w| w.swr().set_bit());
             // Set interupt mask
@@ -287,11 +292,26 @@ pub mod host {
         *addr |= (reg << shift) as u32;
     }
 
-    fn get_intena(slc_host: &SLCHOST) -> u32 {
+    pub fn get_intena(slc_host: &SLCHOST) -> u32 {
         slc_host.host_slc0host_func1_int_ena().read().bits()
     }
 
-    pub unsafe fn intr_clear(slc_host: &SLCHOST, mask: &u32) {
-        slc_host.host_slc0host_int_clr().write(|w| w.bits(*mask));
+    pub fn set_intena(slc_host: &SLCHOST, mask: &u32) {
+        unsafe {
+            slc_host
+                .host_slc0host_func1_int_ena()
+                .write(|w| w.bits(*mask))
+        };
+    }
+
+    pub fn send_int(slc: &SLC, mask: &u8) {
+        unsafe {
+            slc.intvec_tohost()
+                .write(|w| w.slc0_tohost_intvec().bits(*mask))
+        };
+    }
+
+    pub fn intr_clear(slc_host: &SLCHOST, mask: &u32) {
+        unsafe { slc_host.host_slc0host_int_clr().write(|w| w.bits(*mask)) };
     }
 }
