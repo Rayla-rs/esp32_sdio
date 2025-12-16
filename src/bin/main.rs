@@ -37,14 +37,6 @@ async fn main(_spawner: Spawner) {
 
     // let _card_num = peripherals.SDHOST.register_block().hcon().read().card_num();
 
-    let context = esp32_sdio::hal::Context::default();
-    let driver = esp32_sdio::sdio_subordinate::SDIOSupordinate::new(
-        context,
-        peripherals.GPIO14,
-        peripherals.GPIO15,
-        peripherals.GPIO2,
-    );
-
     loop {
         Timer::after(Duration::from_secs(1)).await;
     }

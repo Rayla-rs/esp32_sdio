@@ -1,11 +1,10 @@
 use core::{ops::Not, ptr::null_mut};
 
 use esp32::{HINF, SLC, SLCHOST};
-use esp_hal::dma::{
-    DmaDescriptor, DmaDescriptorFlags, DmaRxBuf, DmaRxBuffer, DmaTxBuf, DmaTxBuffer, Owner,
-};
+use esp_hal::dma::{DmaDescriptor, DmaDescriptorFlags, Owner};
 
 use crate::{
+    driver::SDIOConfig,
     hal::ring_buffer::{RingBuf, RingBufGet},
     ll,
 };
@@ -30,13 +29,44 @@ pub mod ring_buffer {
         Free,
     }
 
+    // make macro to create ring buf :3
+
+    #[macro_export]
+    macro_rules! ring_buf {
+        ($name:ident, $send_queue_size:expr) => {
+            #[link_section = ".dram1.data"]
+            mod inner {
+                static mut $name: [u8; ring_buf_size!($send_queue_size)] =
+                    [0u8; ring_buf_size!($send_queue_size)];
+            }
+            static mut $ident: RingBuf = RingBuf {
+                send_queue_size: $send_queue_size,
+                data: inner::$name.as_mut_ptr(),
+                size: ring_buf_size!($send_queue_size),
+                write_ptr: null_mut(),
+                read_ptr: null_mut(),
+                free_ptr: null_mut(),
+            }
+        };
+    }
+
+    macro_rules! ring_buf_size {
+        ($send_queue_size:expr) => {
+            HAL_DESC_SIZE * ($send_queue_size + 1)
+        };
+    }
+
+    // TODO alloc in static memory
     pub struct RingBuf {
+        pub send_queue_size: usize,
         pub data: *mut u8,
         pub size: usize,
         pub write_ptr: *mut u8,
         pub read_ptr: *mut u8,
         pub free_ptr: *mut u8,
     }
+
+    // have send queue size func return tuple of statics
 
     impl RingBuf {
         pub fn offset_ptr(&self, ptr: RingBufPtr, offset: usize) -> *mut u8 {
@@ -112,7 +142,7 @@ pub mod ring_buffer {
 
         // TODO refactor with optinal if idomatic
         pub fn peek_front(&self) -> *mut u8 {
-            if (self.read_ptr != self.write_ptr) {
+            if self.read_ptr != self.write_ptr {
                 self.offset_ptr(RingBufPtr::Read, HAL_DESC_SIZE)
             } else {
                 null_mut()
@@ -138,13 +168,13 @@ pub enum Error {
 }
 
 #[derive(PartialEq)]
-enum SendMode {
+pub enum SendMode {
     One,
     All,
 }
 
 #[derive(PartialEq, Debug)]
-enum SendState {
+pub enum SendState {
     Idle,
     WaitForStart,
     Sending,
@@ -166,6 +196,7 @@ pub const START_DESC: DmaDescriptor = {
     }
 };
 
+// Note: 5 words (Should be dma compatable)
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DmaHalDescriptor {
@@ -175,7 +206,7 @@ pub struct DmaHalDescriptor {
 }
 
 #[repr(C)]
-struct RecvStailq {
+pub struct RecvStailq {
     stqh_first: *mut DmaDescriptor,
     stqh_last: *mut *mut DmaDescriptor,
 }
@@ -186,7 +217,6 @@ pub struct Context {
     hinf: HINF,
     send_state: SendState,
     send_mode: SendMode,
-    send_queue_size: usize,
     recv_buffer_size: usize,
     send_desc_queue: RingBuf,
     in_flight_head: *mut DmaHalDescriptor,
@@ -195,36 +225,42 @@ pub struct Context {
     returned_desc: *mut DmaHalDescriptor,
     recv_link_list: RecvStailq,
     recv_cur_ret: *mut DmaDescriptor,
-    // timing
-    // highspeed
     no_highspeed: bool,
     timing: ll::SDIOSlaveTiming,
     tail_pkt_len: usize,
 }
 
 impl Context {
-    pub fn init(
-        slc_host: SLCHOST,
-        slc: SLC,
-        hinf: HINF,
-        send_mode: SendMode,
-        send_desc_queue: RingBuf,
-    ) -> Result<Self, Error> {
-        let mut context = Self {
-            slc_host,
-            slc,
-            hinf,
-            send_state: SendState::Idle,
-            send_mode,
-            no_highspeed: true,
-            timing: ll::SDIOSlaveTiming::PSendPSample, // recomened for default
+    pub fn new(config: SDIOConfig, send_desc_queue: RingBuf) -> Self {
+        Self {
+            slc_host: unsafe { esp32::SLCHOST::steal() },
+            slc: unsafe { esp32::SLC::steal() },
+            hinf: unsafe { esp32::HINF::steal() },
+            send_state: crate::hal::SendState::Idle,
+            send_mode: config.send_mode,
+            recv_buffer_size: config.recv_buffer_size,
             send_desc_queue,
-            send_queue_size: 30,  // FIX
-            recv_buffer_size: 30, // FIX
+            in_flight_head: null_mut(),
+            in_flight_end: null_mut(),
+            in_flight_next: null_mut(),
+            returned_desc: null_mut(),
+            recv_link_list: RecvStailq {
+                stqh_first: null_mut(),
+                stqh_last: null_mut(),
+            },
+            recv_cur_ret: null_mut(),
+            no_highspeed: config.no_highspeed,
+            timing: crate::ll::SDIOSlaveTiming::PSendPSample,
+            tail_pkt_len: 0, // TODO
         };
+        todo!()
+    }
 
-        context.init_send_queue()?;
-        Ok(context)
+    pub fn init(&mut self) -> Result<(), Error> {
+        self.send_state = SendState::Idle;
+        self.recv_link_list = todo!(); // init head
+        self.init_send_queue()?;
+        Ok(())
     }
 
     pub fn hw_init(&self) {
@@ -248,7 +284,7 @@ impl Context {
         // No copy for first descriptor
 
         buf.send::<()>(None, null_mut())?;
-        for _ in 0..=self.send_queue_size {
+        for _ in 0..=buf.send_queue_size {
             buf.recv(&raw mut last, null_mut(), ring_buffer::RingBufGet::One)?;
 
             // link desc to last
@@ -280,7 +316,7 @@ impl Context {
 
     // ---- Send
 
-    fn send_isr_invoker_enable(&mut self) {
+    pub fn send_isr_invoker_enable(&mut self) {
         ll::send::reset(&self.slc);
         ll::send::start(&self.slc, START_DESC.next);
 
@@ -290,15 +326,15 @@ impl Context {
         ll::send::hostint_clr(&self.slc_host);
     }
 
-    fn send_isr_invoker_diable(&self) {
+    pub fn send_isr_invoker_diable(&self) {
         ll::send::part_done_clear(&self.slc);
     }
 
-    fn send_handle_isr_invoke(&self) {
+    pub fn send_handle_isr_invoke(&self) {
         ll::send::part_done_intr_ena(&self.slc, false);
     }
 
-    fn send_start(&mut self) -> Result<(), Error> {
+    pub fn send_start(&mut self) -> Result<(), Error> {
         match self.send_state {
             SendState::Idle => Err(Error::InvalidState), // already started
             _ => {
@@ -311,14 +347,14 @@ impl Context {
         }
     }
 
-    fn send_stop(&mut self) {
+    pub fn send_stop(&mut self) {
         ll::send::stop(&self.slc);
         self.send_isr_invoker_diable();
         ll::send::intr_ena(&self.slc, false);
         self.send_state = SendState::Idle;
     }
 
-    fn send_new_packet(&mut self) {
+    pub fn send_new_packet(&mut self) {
         let start_desc = self.in_flight_head;
         let end_desc = self.in_flight_end;
         assert!(!start_desc.is_null());
@@ -333,7 +369,7 @@ impl Context {
         self.send_state = SendState::Sending
     }
 
-    fn send_check_new_packet(&mut self) -> Result<(), Error> {
+    pub fn send_check_new_packet(&mut self) -> Result<(), Error> {
         let mut start = null_mut();
         let mut end = null_mut();
 
@@ -354,7 +390,7 @@ impl Context {
         Ok(())
     }
 
-    fn sdio_slave_hal_send_eof_happened(&self) -> bool {
+    pub fn sdio_slave_hal_send_eof_happened(&self) -> bool {
         // Goto idle state (cur_start=NULL) if transmission done,
         // also update sequence and recycle descs.
         if ll::send::done(&self.slc) {
@@ -367,7 +403,7 @@ impl Context {
         }
     }
 
-    fn send_reset_counter(&mut self) -> Result<(), Error> {
+    pub fn send_reset_counter(&mut self) -> Result<(), Error> {
         match self.send_state {
             SendState::Idle => {
                 ll::send::write_len(&self.slc, 0);
@@ -393,7 +429,7 @@ impl Context {
         }
     }
 
-    fn send_get_inflight_desc<T>(
+    pub fn send_get_inflight_desc<T>(
         &mut self,
         out_arg: *mut *mut T,
         out_returned_cnt: *mut usize,
@@ -426,7 +462,7 @@ impl Context {
         }
     }
 
-    fn send_get_unsent_desc<T>(
+    pub fn send_get_unsent_desc<T>(
         &mut self,
         out_arg: *mut *mut T,
         out_returned_cnt: *mut usize,
@@ -455,7 +491,7 @@ impl Context {
         }
     }
 
-    fn send_get_next_finished_arg(
+    pub fn send_get_next_finished_arg(
         &mut self,
         out_arg: *mut *mut u8,
         out_returned_cnt: *mut usize,
@@ -485,7 +521,7 @@ impl Context {
         }
     }
 
-    fn send_flush_next_buffer(
+    pub fn send_flush_next_buffer(
         &mut self,
         out_arg: *mut *mut u8,
         out_returned_cnt: *mut usize,
@@ -520,7 +556,7 @@ impl Context {
         ret
     }
 
-    fn send_next_packet_if_exist(&mut self) -> Result<(), Error> {
+    pub fn send_next_packet_if_exist(&mut self) -> Result<(), Error> {
         if self.send_state == SendState::WaitForStart {
             if self.in_flight_head.is_null() {
                 let _ = self.send_check_new_packet(); // idk why esp-idf discards err
@@ -537,18 +573,18 @@ impl Context {
         }
     }
 
-    fn send_write_desc(desc: *mut u8, arg: *mut u8) -> Result<(), Error> {
+    pub fn send_write_desc(desc: *mut u8, arg: *mut u8) -> Result<(), Error> {
         let next_desc = send_desc_next(desc.cast());
         unsafe { core::ptr::copy_nonoverlapping(desc, arg.cast(), HAL_DESC_SIZE) };
         send_desc_next_set(desc.cast(), next_desc.cast());
         Ok(())
     }
 
-    fn send_isr_invoke(&self) {
+    pub fn send_isr_invoke(&self) {
         ll::send::part_done_intr_ena(&self.slc, true);
     }
 
-    fn send_queue(&mut self, addr: *mut u8, len: usize, arg: *mut u8) -> Result<(), Error> {
+    pub fn send_queue(&mut self, addr: *mut u8, len: usize, arg: *mut u8) -> Result<(), Error> {
         self.tail_pkt_len += len;
         let mut dma_desc = DmaDescriptor::EMPTY;
         dma_desc.set_size(len);
@@ -571,7 +607,7 @@ impl Context {
 
     // RECV
 
-    fn recv_get_first_empty_buf(&mut self) -> *const DmaDescriptor {
+    pub fn recv_get_first_empty_buf(&mut self) -> *const DmaDescriptor {
         let queue = &raw const self.recv_link_list;
         let mut desc = stailq_first(&raw const self.recv_link_list);
         while !desc.is_null() && unsafe { *desc }.owner() == Owner::Cpu {
@@ -580,14 +616,14 @@ impl Context {
         desc
     }
 
-    fn recv_stop(&mut self) {
+    pub fn recv_stop(&mut self) {
         ll::set_ioready(&self.hinf, false);
         ll::send::stop(&self.slc);
         ll::recv::stop(&self.slc);
         ll::recv::intr_ena(&self.slc, false);
     }
 
-    fn recv_has_next_item(&mut self) -> bool {
+    pub fn recv_has_next_item(&mut self) -> bool {
         if self.recv_cur_ret.is_null() || unsafe { *self.recv_cur_ret }.owner() != Owner::Cpu {
             false
         } else {
@@ -596,7 +632,7 @@ impl Context {
         }
     }
 
-    fn recv_done(&mut self) -> bool {
+    pub fn recv_done(&self) -> bool {
         if ll::recv::done(&self.slc) {
             ll::recv::done_clear(&self.slc);
             true
@@ -605,7 +641,7 @@ impl Context {
         }
     }
 
-    fn recv_init_desc(&mut self, desc: *mut DmaDescriptor, start: *mut u8) {
+    pub fn recv_init_desc(&mut self, desc: *mut DmaDescriptor, start: *mut u8) {
         ll::recv::reset(&self.slc);
         let desc = self.recv_get_first_empty_buf();
         if desc.is_null() {
@@ -616,7 +652,7 @@ impl Context {
         }
     }
 
-    fn recv_start(&mut self) {
+    pub fn recv_start(&mut self) {
         ll::recv::reset(&self.slc);
         let desc = self.recv_get_first_empty_buf();
         if desc.is_null() {
@@ -627,7 +663,7 @@ impl Context {
         }
     }
 
-    fn recv_reset_counter(&mut self) {
+    pub fn recv_reset_counter(&mut self) {
         ll::recv::size_reset(&self.slc);
         let mut desc = self.recv_get_first_empty_buf();
         while !desc.is_null() {
@@ -636,7 +672,7 @@ impl Context {
         }
     }
 
-    fn recv_flush_one_buffer(&mut self) {
+    pub fn recv_flush_one_buffer(&mut self) {
         let queue = &raw mut self.recv_link_list;
         let desc = stailq_first(queue);
         assert!(desc.is_null().not());
@@ -647,7 +683,7 @@ impl Context {
         ll::recv::size_inc(&self.slc);
     }
 
-    fn load_buf(&mut self, desc: *mut DmaDescriptor) {
+    pub fn load_buf(&mut self, desc: *mut DmaDescriptor) {
         let queue = &raw const self.recv_link_list;
         unsafe { *desc }.set_owner(Owner::Dma);
 
@@ -670,7 +706,7 @@ impl Context {
         ll::recv::size_inc(&self.slc);
     }
 
-    fn show_queue_item(desc: *mut DmaDescriptor) {
+    pub fn show_queue_item(desc: *mut DmaDescriptor) {
         log::debug!("queue item: {:?}", desc)
     }
 
@@ -678,69 +714,69 @@ impl Context {
 
     // ---- Host
 
-    fn hostint_get_ena(&self, out_int_mask: *mut u32) {
+    pub fn hostint_get_ena(&self, out_int_mask: *mut u32) {
         unsafe { *out_int_mask = ll::host::get_intena(&self.slc_host) }
     }
 
-    fn hostint_clear(&self, mask: u32) {
+    pub fn hostint_clear(&self, mask: u32) {
         ll::host::intr_clear(&self.slc_host, &mask);
     }
 
-    fn hostint_set_ena(&self, mask: u32) {
+    pub fn hostint_set_ena(&self, mask: u32) {
         ll::host::set_intena(&self.slc_host, &mask);
     }
 
-    fn hostint_send(&self, mask: u8) {
+    pub fn hostint_send(&self, mask: u8) {
         ll::host::send_int(&self.slc, &mask);
     }
 
-    fn get_reg(&self, pos: usize) -> u8 {
+    pub fn get_reg(&self, pos: usize) -> u8 {
         unsafe { ll::host::get_reg(&self.slc_host, pos) }
     }
 
-    fn set_reg(&mut self, pos: usize, reg: u8) {
+    pub fn set_reg(&mut self, pos: usize, reg: u8) {
         unsafe { ll::host::set_reg(&self.slc_host, pos, reg) };
     }
 
-    fn slvint_fetch_clear(&self, out_slv_int: &mut u32) {
+    pub fn slvint_fetch_clear(&self, out_slv_int: &mut u32) {
         unsafe { ll::slvint_fetch_clear(&self.slc, out_slv_int) };
     }
 
-    fn get_intr_status_reg(&self) -> u32 {
+    pub fn get_intr_status_reg(&self) -> u32 {
         ll::get_intr_status_reg(&self.slc)
     }
 }
 
-fn stailq_first(queue: *const RecvStailq) -> *const DmaDescriptor {
+pub fn stailq_first(queue: *const RecvStailq) -> *const DmaDescriptor {
     // big brain
     queue.cast()
 }
 
-fn stailq_next(desc: *const DmaDescriptor) -> *const DmaDescriptor {
+pub fn stailq_next(desc: *const DmaDescriptor) -> *const DmaDescriptor {
     unsafe { *desc }.next
 }
 
-fn stailq_remove_head(queue: *mut RecvStailq) {
+pub fn stailq_remove_head(queue: *mut RecvStailq) {
     unsafe { (*queue).stqh_first = (*(*queue).stqh_first).next }; // I assume this is how they did it
 }
 
-fn stailq_insert_tail(queue: *mut RecvStailq, mut desc: *mut DmaDescriptor) {
+pub fn stailq_insert_tail(queue: *mut RecvStailq, mut desc: *mut DmaDescriptor) {
     unsafe {
         (**(*queue).stqh_last).next = desc;
         (*queue).stqh_last = &raw mut desc;
     } // again made of assumption :3
 }
 
-fn stailq_last(queue: *const RecvStailq) -> *const DmaDescriptor {
+pub fn stailq_last(queue: *const RecvStailq) -> *const DmaDescriptor {
     unsafe { *(*queue).stqh_last }
 }
 
-fn send_desc_next(desc: *mut DmaHalDescriptor) -> *mut DmaHalDescriptor {
+pub fn send_desc_next(desc: *mut DmaHalDescriptor) -> *mut DmaHalDescriptor {
     // again same allignment in memory...
     // yes this is cooked
     unsafe { *desc }.dma_desc.next.cast()
 }
 
-fn send_desc_next_set(desc: *mut DmaHalDescriptor, arg: *mut DmaDescriptor) {
+pub fn send_desc_next_set(desc: *mut DmaHalDescriptor, arg: *mut DmaDescriptor) {
     unsafe { *desc.cast::<DmaDescriptor>() }.next = arg;
 }

@@ -1,6 +1,8 @@
 #![no_std]
+#![feature(generic_const_exprs)]
 //! Sdio host
 
+mod driver;
 pub mod hal;
 mod ll;
 pub mod sdio_subordinate;
