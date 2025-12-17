@@ -30,15 +30,18 @@ impl Default for SDIOConfig {
     }
 }
 
-struct SDIOSubordinate {
-    context: Mutex<CriticalSectionRawMutex, RefCell<Context>>,
+struct SDIOSubordinate<const N: usize> {
+    context: Mutex<CriticalSectionRawMutex, RefCell<Context<N>>>,
     channel: Channel<CriticalSectionRawMutex, *mut u8, 10>,
     events: [Signal<CriticalSectionRawMutex, ()>; 8],
     recv_event: Signal<CriticalSectionRawMutex, ()>,
 }
 
-impl SDIOSubordinate {
-    fn init_context(config: SDIOConfig, send_desc_queue: RingBuf) -> Result<Context, Error> {
+impl<const N: usize> SDIOSubordinate<N> {
+    fn init_context(
+        config: SDIOConfig,
+        send_desc_queue: RingBuf<N>,
+    ) -> Result<Context<'static, N>, Error> {
         let mut context = Context::new(config, send_desc_queue);
         context.init()?;
         Ok(context)
@@ -84,7 +87,7 @@ impl SDIOSubordinate {
         Ok(())
     }
 
-    async fn initialize(config: SDIOConfig, send_desc_queue: RingBuf) -> Result<Self, Error> {
+    async fn initialize(config: SDIOConfig, send_desc_queue: RingBuf<N>) -> Result<Self, Error> {
         let context = Mutex::new(RefCell::new(Self::init_context(config, send_desc_queue)?));
 
         // intr alloc
@@ -172,7 +175,7 @@ mod intr {
     // have signals and channels global to be accessed by inter and main
 
     use super::*;
-    static DRIVER: SDIOSubordinate = todo!();
+    static DRIVER: SDIOSubordinate<6> = todo!();
 
     pub fn enable_slc0(priority: Priority) {
         unsafe {
@@ -213,9 +216,9 @@ mod intr {
 
     #[unsafe(no_mangle)]
     extern "C" fn sdio_intr() {
-        sdio_iter_send(&driver);
-        sdio_intr_recv(&driver);
-        sdio_iter_host(&driver);
+        sdio_iter_send(&DRIVER);
+        sdio_intr_recv(&DRIVER);
+        sdio_iter_host(&DRIVER);
     }
 
     fn sdio_iter_send(driver: &'static SDIOSubordinate) {
