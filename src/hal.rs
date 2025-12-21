@@ -1,7 +1,7 @@
 use core::{ops::Not, ptr::null_mut};
 
 use esp32::{HINF, SLC, SLCHOST};
-use esp_hal::dma::{DmaDescriptor, DmaDescriptorFlags, Owner};
+use esp_hal::dma::{DmaDescriptor, DmaDescriptorFlags, DmaRxBuf, Owner};
 
 use crate::{
     driver::SDIOConfig,
@@ -79,7 +79,7 @@ pub mod ring_buffer {
             unsafe {
                 let mut offset_ptr = buf_ptr.offset(offset as isize);
                 if offset_ptr >= self.data.add(self.size) {
-                    offset_ptr = offset_ptr.offset(self.size as isize);
+                    offset_ptr = offset_ptr.offset(-(self.size as isize));
                 }
                 offset_ptr
             }
@@ -165,6 +165,9 @@ pub enum Error {
     InvalidArg,
     InvalidState,
     NotFound,
+    NotFinished,
+    Timeout,
+    WaitQueueFull,
 }
 
 #[derive(PartialEq)]
@@ -196,7 +199,7 @@ pub const START_DESC: DmaDescriptor = {
     }
 };
 
-// Note: 5 words (Should be dma compatable)
+//Note: 5 words (Should be dma compatable)
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DmaHalDescriptor {
@@ -211,6 +214,8 @@ pub struct RecvStailq {
     stqh_last: *mut *mut DmaDescriptor,
 }
 
+// TODO Use DmaRxBuf instead of RingBuf
+
 pub struct Context {
     slc_host: SLCHOST,
     slc: SLC,
@@ -223,12 +228,14 @@ pub struct Context {
     in_flight_end: *mut DmaHalDescriptor,
     in_flight_next: *mut DmaHalDescriptor,
     returned_desc: *mut DmaHalDescriptor,
-    recv_link_list: RecvStailq,
+    pub recv_link_list: DmaRxBuf,
     recv_cur_ret: *mut DmaDescriptor,
     no_highspeed: bool,
     timing: ll::SDIOSlaveTiming,
     tail_pkt_len: usize,
 }
+
+// pdma for dma
 
 impl Context {
     pub fn new(config: SDIOConfig, send_desc_queue: RingBuf) -> Self {
@@ -244,10 +251,7 @@ impl Context {
             in_flight_end: null_mut(),
             in_flight_next: null_mut(),
             returned_desc: null_mut(),
-            recv_link_list: RecvStailq {
-                stqh_first: null_mut(),
-                stqh_last: null_mut(),
-            },
+            recv_link_list: config.dma_rx_buf,
             recv_cur_ret: null_mut(),
             no_highspeed: config.no_highspeed,
             timing: crate::ll::SDIOSlaveTiming::PSendPSample,
@@ -258,7 +262,6 @@ impl Context {
 
     pub fn init(&mut self) -> Result<(), Error> {
         self.send_state = SendState::Idle;
-        self.recv_link_list = todo!(); // init head
         self.init_send_queue()?;
         Ok(())
     }
@@ -641,6 +644,8 @@ impl Context {
         }
     }
 
+    // TODO recv_unload_desc
+
     pub fn recv_init_desc(&mut self, desc: *mut DmaDescriptor, start: *mut u8) {
         ll::recv::reset(&self.slc);
         let desc = self.recv_get_first_empty_buf();
@@ -672,16 +677,16 @@ impl Context {
         }
     }
 
-    pub fn recv_flush_one_buffer(&mut self) {
-        let queue = &raw mut self.recv_link_list;
-        let desc = stailq_first(queue);
-        assert!(desc.is_null().not());
-        assert!(unsafe { *desc }.owner() == Owner::Cpu);
-        stailq_remove_head(queue);
-        unsafe { *desc }.set_owner(Owner::Dma);
-        stailq_insert_tail(queue, desc.cast_mut());
-        ll::recv::size_inc(&self.slc);
-    }
+    // pub fn recv_flush_one_buffer(&mut self) {
+    //     let queue = &raw mut self.recv_link_list;
+    //     let desc = stailq_first(queue);
+    //     assert!(desc.is_null().not());
+    //     assert!(unsafe { *desc }.owner() == Owner::Cpu);
+    //     stailq_remove_head(queue);
+    //     unsafe { *desc }.set_owner(Owner::Dma);
+    //     stailq_insert_tail(queue, desc.cast_mut());
+    //     ll::recv::size_inc(&self.slc);
+    // }
 
     pub fn load_buf(&mut self, desc: *mut DmaDescriptor) {
         let queue = &raw const self.recv_link_list;

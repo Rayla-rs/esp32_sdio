@@ -132,7 +132,7 @@ pub mod send {
     // changes desc: Descriptor to just the address
     pub fn start(slc: &SLC, addr: *mut DmaDescriptor) {
         slc._0rx_link().write(|w| {
-            unsafe { w.slc0_rxlink_addr().bits(addr as u32) };
+            unsafe { w.slc0_rxlink_addr().bits(addr.addr() as u32) };
             w.slc0_rxlink_start().set_bit()
         });
     }
